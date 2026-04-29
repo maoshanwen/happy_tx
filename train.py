@@ -108,6 +108,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--dropout_rate', type=float, default=0.01,
                         help='Dropout rate for the backbone '
                              '(seq id-embedding dropout is twice this value)')
+        parser.add_argument('--enable_query_ad_cosine', action='store_true', default=False,
+                        help='Enable query-ad cosine feature injection into logits')
+        parser.add_argument('--cosine_scale', type=float, default=0.15,
+                        help='Scale factor for query-ad cosine feature injection')
     parser.add_argument('--seq_top_k', type=int, default=50,
                         help='Number of most-recent tokens kept by LongerEncoder '
                              '(only effective when --seq_encoder_type=longer)')
@@ -298,6 +302,8 @@ def main() -> None:
         "seq_encoder_type": args.seq_encoder_type,
         "hidden_mult": args.hidden_mult,
         "dropout_rate": args.dropout_rate,
+        "enable_query_ad_cosine": args.enable_query_ad_cosine,
+        "cosine_scale": args.cosine_scale,
         "seq_top_k": args.seq_top_k,
         "seq_causal": args.seq_causal,
         "action_num": args.action_num,

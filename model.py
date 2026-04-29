@@ -1216,6 +1216,10 @@ class PCVRHyFormer(nn.Module):
         seq_encoder_type: str = 'transformer',
         hidden_mult: int = 4,
         dropout_rate: float = 0.01,
+        enable_query_ad_cosine: bool = False,
+        cosine_scale: float = 0.15,
+        enable_second_order_interaction: bool = False,
+        second_order_self_interaction: bool = False,
         seq_top_k: int = 50,
         seq_causal: bool = False,
         action_num: int = 1,
@@ -1244,6 +1248,10 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.enable_query_ad_cosine = enable_query_ad_cosine
+        self.cosine_scale = cosine_scale
+        self.enable_second_order_interaction = enable_second_order_interaction
+        self.second_order_self_interaction = second_order_self_interaction
 
         # ================== NS Tokens Construction ==================
 
@@ -1416,6 +1424,18 @@ class PCVRHyFormer(nn.Module):
         self.output_proj = nn.Sequential(
             nn.Linear(num_queries * self.num_sequences * d_model, d_model),
             nn.LayerNorm(d_model),
+        )
+
+        # Optional second-order interaction branch (DLRM-style compact interaction features).
+        num_fields = 2  # [output, mean(NS)]
+        if second_order_self_interaction:
+            interaction_dim = num_fields * (num_fields + 1) // 2
+        else:
+            interaction_dim = num_fields * (num_fields - 1) // 2
+        self.second_order_proj = nn.Sequential(
+            nn.Linear(interaction_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
         )
 
         # Dropout
@@ -1631,6 +1651,38 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _compute_second_order_vector(self, base_output: torch.Tensor, ns_tokens: torch.Tensor) -> torch.Tensor:
+        """Compute compact second-order interaction features and project back to d_model."""
+        ns_mean = ns_tokens.mean(dim=1)  # (B, D)
+        fields = torch.stack([base_output, ns_mean], dim=1)  # (B, F=2, D)
+        gram = torch.bmm(fields, fields.transpose(1, 2))  # (B, F, F)
+
+        if self.second_order_self_interaction:
+            tri_idx = torch.triu_indices(gram.shape[1], gram.shape[2], offset=0, device=gram.device)
+        else:
+            tri_idx = torch.triu_indices(gram.shape[1], gram.shape[2], offset=1, device=gram.device)
+
+        inter = gram[:, tri_idx[0], tri_idx[1]]  # (B, interaction_dim)
+        return self.second_order_proj(inter)
+
+    def _compute_query_ad_cosine_logit(
+        self,
+        user_dense_tok: Optional[torch.Tensor],
+        item_dense_tok: Optional[torch.Tensor],
+        logits: torch.Tensor,
+    ) -> torch.Tensor:
+        """Inject scaled cosine similarity as a lightweight logit feature."""
+        if (not self.enable_query_ad_cosine) or user_dense_tok is None or item_dense_tok is None:
+            return logits
+
+        cosine = F.cosine_similarity(
+            user_dense_tok.squeeze(1),
+            item_dense_tok.squeeze(1),
+            dim=-1,
+            eps=1e-8,
+        )
+        return logits + self.cosine_scale * cosine.unsqueeze(-1)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1638,6 +1690,8 @@ class PCVRHyFormer(nn.Module):
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
         ns_parts = [user_ns]
+        user_dense_tok = None
+        item_dense_tok = None
         if self.has_user_dense:
             user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
             ns_parts.append(user_dense_tok)
@@ -1670,8 +1724,30 @@ class PCVRHyFormer(nn.Module):
             apply_dropout=self.training
         )
 
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP1
+        # SOURCE_CONTEST: kaggle:criteo-display-ad-challenge
+        # SOURCE_TITLE: Display Advertising Challenge
+        # HYPOTHESIS: 在DLRM中实现自定义Keras层，通过矩阵乘法计算所有嵌入式特征的二阶交互，并可选择是否包含自交互，形成紧凑的特征交叉表示
+        # EXPECTED_METRIC: val_auc_up
+        # ABLATION_SWITCH: --enable_second_order_interaction --second_order_self_interaction false
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        if self.enable_second_order_interaction:
+            output = output + self._compute_second_order_vector(output, ns_tokens)
+
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP2
+        # SOURCE_CONTEST: kaggle:kddcup2012-track2
+        # SOURCE_TITLE: KDD Cup 2012, Track 2
+        # HYPOTHESIS: Compute cosine similarity between query/user dense representation and ad/item dense representation, then inject it into logits as a lightweight relevance signal.
+        # EXPECTED_METRIC: val_auc_up, val_logloss_down
+        # ABLATION_SWITCH: --enable_query_ad_cosine --cosine_scale 0.15
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        logits = self._compute_query_ad_cosine_logit(user_dense_tok, item_dense_tok, logits)
         return logits
 
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1681,6 +1757,8 @@ class PCVRHyFormer(nn.Module):
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
 
         ns_parts = [user_ns]
+        user_dense_tok = None
+        item_dense_tok = None
         if self.has_user_dense:
             user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
             ns_parts.append(user_dense_tok)
@@ -1710,5 +1788,9 @@ class PCVRHyFormer(nn.Module):
             apply_dropout=False
         )
 
+        if self.enable_second_order_interaction:
+            output = output + self._compute_second_order_vector(output, ns_tokens)
+
         logits = self.clsfier(output)
+        logits = self._compute_query_ad_cosine_logit(user_dense_tok, item_dense_tok, logits)
         return logits, output
