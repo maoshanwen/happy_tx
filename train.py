@@ -81,6 +81,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
+    parser.add_argument('--enable_popular_fallback', action='store_true', default=False,
+                        help='Enable low-confidence probability fallback during evaluation')
+    parser.add_argument('--popular_fallback_ratio', type=float, default=0.05,
+                        help='Ratio of lowest-confidence samples to apply fallback gate')
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
@@ -377,6 +381,8 @@ def main() -> None:
         schema_path=schema_path,
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
+        enable_popular_fallback=args.enable_popular_fallback,
+        popular_fallback_ratio=args.popular_fallback_ratio,
         train_config=vars(args),
         item_popularity_map=item_popularity_map,
         eval_pop_buckets=args.eval_pop_buckets,
