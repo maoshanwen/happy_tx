@@ -108,9 +108,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--dropout_rate', type=float, default=0.01,
                         help='Dropout rate for the backbone '
                              '(seq id-embedding dropout is twice this value)')
-        parser.add_argument('--enable_second_order_interaction', action='store_true', default=False,
+    parser.add_argument('--enable_second_order_interaction', action='store_true', default=False,
                         help='Enable second-order feature interaction layer before classifier')
-        parser.add_argument('--second_order_self_interaction', type=str, default='false', choices=['true', 'false'],
+    parser.add_argument('--second_order_self_interaction', type=str, default='false', choices=['true', 'false'],
                         help='Whether second-order interaction includes self terms')
     parser.add_argument('--seq_top_k', type=int, default=50,
                         help='Number of most-recent tokens kept by LongerEncoder '
