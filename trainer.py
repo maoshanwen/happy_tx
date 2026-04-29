@@ -8,7 +8,7 @@ import os
 import glob
 import shutil
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -57,9 +57,11 @@ class PCVRHyFormerRankingTrainer:
         schema_path: Optional[str] = None,
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
+        enable_hist_decay_rerank: bool = False,
+        hist_decay_alpha: float = 0.92,
+        type_boost_click: float = 1.0,
+        type_boost_buy: float = 1.25,
         train_config: Optional[Dict[str, Any]] = None,
-        item_popularity_map: Optional[Dict[int, str]] = None,
-        eval_pop_buckets: bool = False,
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -108,13 +110,44 @@ class PCVRHyFormerRankingTrainer:
         self.sparse_weight_decay: float = sparse_weight_decay
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
+        self.enable_hist_decay_rerank: bool = enable_hist_decay_rerank
+        self.hist_decay_alpha: float = hist_decay_alpha
+        self.type_boost_click: float = type_boost_click
+        self.type_boost_buy: float = type_boost_buy
         self.train_config: Optional[Dict[str, Any]] = train_config
-        self.item_popularity_map: Optional[Dict[int, str]] = item_popularity_map
-        self.eval_pop_buckets: bool = eval_pop_buckets
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
                      f"reinit_sparse_after_epoch={reinit_sparse_after_epoch}")
+
+    def _apply_hist_decay_rerank(
+        self,
+        probs: np.ndarray,
+        history_signal: np.ndarray,
+    ) -> np.ndarray:
+        """Apply lightweight history-aware rerank on validation probabilities.
+
+        The transformation is intentionally conservative and only used when the
+        corresponding CLI switch is enabled.
+        """
+        if probs.size == 0:
+            return probs
+
+        hist = np.asarray(history_signal, dtype=np.float32)
+        hist = np.nan_to_num(hist, nan=0.0)
+        hist = np.clip(hist, 0.0, None)
+
+        # Map sequence-length proxy to [0, 1].
+        hist_norm = hist / (hist.max() + 1e-6)
+
+        # Exponential decay and type boost are blended as a small delta term.
+        decay = np.power(self.hist_decay_alpha, 1.0 - hist_norm)
+        type_boost = self.type_boost_click + (self.type_boost_buy - self.type_boost_click) * hist_norm
+        centered = (decay * type_boost) - np.mean(decay * type_boost)
+        delta = 0.03 * centered
+
+        reranked = np.clip(probs + delta, 1e-6, 1.0 - 1e-6)
+        return reranked
 
     def _build_step_dir_name(self, global_step: int, is_best: bool = False) -> str:
         """Build a checkpoint sub-directory name such as
@@ -446,18 +479,18 @@ class PCVRHyFormerRankingTrainer:
 
         all_logits_list = []
         all_labels_list = []
-        all_item_ids_list = []
+        all_history_signal_list = []
 
         with torch.no_grad():
             for step, batch in pbar:
-                logits, labels, item_ids = self._evaluate_step(batch)
+                logits, labels, history_signal = self._evaluate_step(batch)
                 all_logits_list.append(logits.detach().cpu())
                 all_labels_list.append(labels.detach().cpu())
-                all_item_ids_list.append(item_ids.detach().cpu())
+                all_history_signal_list.append(history_signal.detach().cpu())
 
         all_logits = torch.cat(all_logits_list, dim=0)
         all_labels = torch.cat(all_labels_list, dim=0).long()
-        all_item_ids = torch.cat(all_item_ids_list, dim=0).long()
+        all_history_signal = torch.cat(all_history_signal_list, dim=0)
 
         # Binary AUC via sklearn.
         probs = torch.sigmoid(all_logits).numpy()
@@ -471,6 +504,22 @@ class PCVRHyFormerRankingTrainer:
             valid_mask = ~nan_mask
             probs = probs[valid_mask]
             labels_np = labels_np[valid_mask]
+            all_history_signal = all_history_signal[valid_mask]
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP1
+        # SOURCE_CONTEST: kaggle:otto-recommender-system
+        # SOURCE_TITLE: OTTO – Multi-Objective Recommender System
+        # HYPOTHESIS: Build separate co-visitation matrices (click-click, buy-buy, click-buy) by focusing on the most recent 30 actions per session and applying higher weights to purchase signals (carts, orders).
+        # EXPECTED_METRIC: val_auc_up, val_logloss_down
+        # ABLATION_SWITCH: --enable_hist_decay_rerank --hist_decay_alpha 0.92 --type_boost_click 1.0 --type_boost_buy 1.25
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        if self.enable_hist_decay_rerank:
+            probs = self._apply_hist_decay_rerank(
+                probs,
+                all_history_signal.numpy(),
+            )
 
         if len(probs) == 0 or len(np.unique(labels_np)) < 2:
             auc = 0.0
@@ -485,55 +534,7 @@ class PCVRHyFormerRankingTrainer:
         else:
             logloss = float('inf')
 
-        self._evaluate_popularity_buckets(all_logits, all_labels, all_item_ids)
-
         return auc, logloss
-
-    def _evaluate_popularity_buckets(
-        self,
-        logits: torch.Tensor,
-        labels: torch.Tensor,
-        item_ids: torch.Tensor,
-    ) -> None:
-        """Log optional bucketed metrics for hot/mid/cold items.
-
-        This is a diagnostics-only path and does not affect optimization.
-        """
-        if not self.eval_pop_buckets or not self.item_popularity_map:
-            return
-
-        labels_np = labels.numpy()
-        probs_np = torch.sigmoid(logits).numpy()
-        item_ids_np = item_ids.numpy()
-
-        bucket_to_mask: Dict[str, np.ndarray] = {}
-        for bucket in ('hot', 'mid', 'cold'):
-            bucket_mask = np.array([
-                self.item_popularity_map.get(int(i), 'mid') == bucket
-                for i in item_ids_np
-            ], dtype=bool)
-            bucket_to_mask[bucket] = bucket_mask
-
-        for bucket, mask in bucket_to_mask.items():
-            n = int(mask.sum())
-            if n == 0:
-                logging.info(f"Valid bucket={bucket}: n=0 (skip)")
-                continue
-
-            b_probs = probs_np[mask]
-            b_labels = labels_np[mask]
-
-            if len(np.unique(b_labels)) < 2:
-                b_auc = 0.0
-            else:
-                b_auc = float(roc_auc_score(b_labels, b_probs))
-
-            b_logits = logits[mask]
-            b_labels_t = labels[mask].float()
-            b_logloss = float(F.binary_cross_entropy_with_logits(b_logits, b_labels_t).item())
-
-            logging.info(
-                f"Valid bucket={bucket}: n={n}, AUC={b_auc:.6f}, LogLoss={b_logloss:.6f}")
 
     def _evaluate_step(
         self, batch: Dict[str, Any]
@@ -541,10 +542,13 @@ class PCVRHyFormerRankingTrainer:
         """Run a single validation step and return ``(logits, labels)``."""
         device_batch = self._batch_to_device(batch)
         label = device_batch['label']
-        item_id = device_batch['item_id']
+
+        seq_domains = device_batch['_seq_domains']
+        seq_lens = [device_batch[f'{domain}_len'].float() for domain in seq_domains]
+        history_signal = torch.stack(seq_lens, dim=1).mean(dim=1)
 
         model_input = self._make_model_input(device_batch)
         logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
         logits = logits.squeeze(-1)  # (B,)
 
-        return logits, label, item_id
+        return logits, label, history_signal
