@@ -1216,6 +1216,8 @@ class PCVRHyFormer(nn.Module):
         seq_encoder_type: str = 'transformer',
         hidden_mult: int = 4,
         dropout_rate: float = 0.01,
+        enable_second_order_interaction: bool = False,
+        second_order_self_interaction: bool = False,
         seq_top_k: int = 50,
         seq_causal: bool = False,
         action_num: int = 1,
@@ -1244,6 +1246,8 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.enable_second_order_interaction = enable_second_order_interaction
+        self.second_order_self_interaction = second_order_self_interaction
 
         # ================== NS Tokens Construction ==================
 
@@ -1416,6 +1420,18 @@ class PCVRHyFormer(nn.Module):
         self.output_proj = nn.Sequential(
             nn.Linear(num_queries * self.num_sequences * d_model, d_model),
             nn.LayerNorm(d_model),
+        )
+
+        # Optional second-order interaction branch (DLRM-style compact interaction features).
+        num_fields = 2  # [output, mean(NS)]
+        if second_order_self_interaction:
+            interaction_dim = num_fields * (num_fields + 1) // 2
+        else:
+            interaction_dim = num_fields * (num_fields - 1) // 2
+        self.second_order_proj = nn.Sequential(
+            nn.Linear(interaction_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
         )
 
         # Dropout
@@ -1631,6 +1647,20 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _compute_second_order_vector(self, base_output: torch.Tensor, ns_tokens: torch.Tensor) -> torch.Tensor:
+        """Compute compact second-order interaction features and project back to d_model."""
+        ns_mean = ns_tokens.mean(dim=1)  # (B, D)
+        fields = torch.stack([base_output, ns_mean], dim=1)  # (B, F=2, D)
+        gram = torch.bmm(fields, fields.transpose(1, 2))  # (B, F, F)
+
+        if self.second_order_self_interaction:
+            tri_idx = torch.triu_indices(gram.shape[1], gram.shape[2], offset=0, device=gram.device)
+        else:
+            tri_idx = torch.triu_indices(gram.shape[1], gram.shape[2], offset=1, device=gram.device)
+
+        inter = gram[:, tri_idx[0], tri_idx[1]]  # (B, interaction_dim)
+        return self.second_order_proj(inter)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1669,6 +1699,18 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP1
+        # SOURCE_CONTEST: kaggle:criteo-display-ad-challenge
+        # SOURCE_TITLE: Display Advertising Challenge
+        # HYPOTHESIS: 在DLRM中实现自定义Keras层，通过矩阵乘法计算所有嵌入式特征的二阶交互，并可选择是否包含自交互，形成紧凑的特征交叉表示
+        # EXPECTED_METRIC: val_auc_up
+        # ABLATION_SWITCH: --enable_second_order_interaction --second_order_self_interaction false
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        if self.enable_second_order_interaction:
+            output = output + self._compute_second_order_vector(output, ns_tokens)
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1709,6 +1751,9 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+
+        if self.enable_second_order_interaction:
+            output = output + self._compute_second_order_vector(output, ns_tokens)
 
         logits = self.clsfier(output)
         return logits, output
