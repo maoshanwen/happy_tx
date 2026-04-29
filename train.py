@@ -14,7 +14,7 @@ import json
 import argparse
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import List, Tuple
 
 import torch
 
@@ -81,6 +81,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
+    parser.add_argument('--enable_hist_decay_rerank', action='store_true', default=False,
+                        help='Enable history-aware exponential-decay rerank during evaluation only')
+    parser.add_argument('--hist_decay_alpha', type=float, default=0.92,
+                        help='Decay alpha for history-aware rerank (effective when enabled)')
+    parser.add_argument('--hist_recent_k', type=int, default=30,
+                        help='Cap history signal by recent-k actions for history-aware rerank')
+    parser.add_argument('--type_boost_click', type=float, default=1.0,
+                        help='Click-type boost factor for history-aware rerank')
+    parser.add_argument('--type_boost_buy', type=float, default=1.25,
+                        help='Buy-type boost factor for history-aware rerank')
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
@@ -108,6 +118,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--dropout_rate', type=float, default=0.01,
                         help='Dropout rate for the backbone '
                              '(seq id-embedding dropout is twice this value)')
+    parser.add_argument('--enable_second_order_interaction', action='store_true', default=False,
+                        help='Enable second-order feature interaction layer before classifier')
+    parser.add_argument('--second_order_self_interaction', type=str, default='false', choices=['true', 'false'],
+                        help='Whether second-order interaction includes self terms')
     parser.add_argument('--seq_top_k', type=int, default=50,
                         help='Number of most-recent tokens kept by LongerEncoder '
                              '(only effective when --seq_encoder_type=longer)')
@@ -194,16 +208,8 @@ def parse_args() -> argparse.Namespace:
                         help='Number of item NS tokens in rankmixer mode '
                              '(0 = automatically use the number of item groups)')
 
-    # Optional popularity-bucket evaluation (post-hoc diagnostics).
-    parser.add_argument('--item_popularity_json', type=str, default='',
-                        help='Optional path to a JSON file that maps item_id '
-                            'to popularity bucket (hot/mid/cold). Used only '
-                            'for bucketed validation metrics.')
-    parser.add_argument('--eval_pop_buckets', action='store_true', default=False,
-                        help='If set, report hot/mid/cold validation AUC and '
-                            'logloss when --item_popularity_json is provided')
-
     args = parser.parse_args()
+    args.second_order_self_interaction = (args.second_order_self_interaction == 'true')
 
     # Environment variables take precedence.
     args.data_dir = os.environ.get('TRAIN_DATA_PATH', args.data_dir)
@@ -298,6 +304,8 @@ def main() -> None:
         "seq_encoder_type": args.seq_encoder_type,
         "hidden_mult": args.hidden_mult,
         "dropout_rate": args.dropout_rate,
+        "enable_second_order_interaction": args.enable_second_order_interaction,
+        "second_order_self_interaction": args.second_order_self_interaction,
         "seq_top_k": args.seq_top_k,
         "seq_causal": args.seq_causal,
         "action_num": args.action_num,
@@ -323,25 +331,6 @@ def main() -> None:
     logging.info(f"Item NS groups: {item_ns_groups}")
     total_params = sum(p.numel() for p in model.parameters())
     logging.info(f"Total parameters: {total_params:,}")
-
-    # ---- Optional item popularity map for bucketed validation metrics ----
-    item_popularity_map: Optional[Dict[int, str]] = None
-    if args.item_popularity_json:
-        if not os.path.exists(args.item_popularity_json):
-            raise FileNotFoundError(
-                f"item popularity JSON not found at {args.item_popularity_json}")
-        with open(args.item_popularity_json, 'r') as f:
-            raw = json.load(f)
-        if isinstance(raw, dict) and 'item_bucket' in raw and isinstance(raw['item_bucket'], dict):
-            raw_map = raw['item_bucket']
-        elif isinstance(raw, dict):
-            raw_map = raw
-        else:
-            raise ValueError(
-                "item popularity JSON must be an object, or contain an 'item_bucket' object")
-        item_popularity_map = {int(k): str(v) for k, v in raw_map.items()}
-        logging.info(
-            f"Loaded item popularity map with {len(item_popularity_map)} items from {args.item_popularity_json}")
 
     # ---- Training ----
     early_stopping = EarlyStopping(
@@ -377,9 +366,12 @@ def main() -> None:
         schema_path=schema_path,
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
+        enable_hist_decay_rerank=args.enable_hist_decay_rerank,
+        hist_decay_alpha=args.hist_decay_alpha,
+        hist_recent_k=args.hist_recent_k,
+        type_boost_click=args.type_boost_click,
+        type_boost_buy=args.type_boost_buy,
         train_config=vars(args),
-        item_popularity_map=item_popularity_map,
-        eval_pop_buckets=args.eval_pop_buckets,
     )
 
     trainer.train()
