@@ -202,6 +202,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_pop_buckets', action='store_true', default=False,
                         help='If set, report hot/mid/cold validation AUC and '
                             'logloss when --item_popularity_json is provided')
+    parser.add_argument('--enable_dense_cross_features', action='store_true', default=False,
+                        help='Enable lightweight user-item dense cross feature injection')
+    parser.add_argument('--dense_cross_scale', type=float, default=0.20,
+                        help='Residual scale for dense cross feature injection')
 
     args = parser.parse_args()
 
@@ -310,6 +314,8 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "enable_dense_cross_features": args.enable_dense_cross_features,
+        "dense_cross_scale": args.dense_cross_scale,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)

@@ -1225,6 +1225,8 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        enable_dense_cross_features: bool = False,
+        dense_cross_scale: float = 0.20,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1244,6 +1246,8 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.enable_dense_cross_features = enable_dense_cross_features
+        self.dense_cross_scale = dense_cross_scale
 
         # ================== NS Tokens Construction ==================
 
@@ -1309,6 +1313,12 @@ class PCVRHyFormer(nn.Module):
             self.item_dense_proj = nn.Sequential(
                 nn.Linear(item_dense_dim, d_model),
                 nn.LayerNorm(d_model),
+            )
+        if self.has_user_dense and self.has_item_dense:
+            self.dense_cross_proj = nn.Sequential(
+                nn.Linear(d_model, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
             )
 
         # Total NS token count
@@ -1631,6 +1641,18 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _compute_dense_cross_vector(
+        self,
+        user_dense_tok: Optional[torch.Tensor],
+        item_dense_tok: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """Project elementwise dense-token cross into a residual vector."""
+        if (not self.enable_dense_cross_features) or user_dense_tok is None or item_dense_tok is None:
+            return None
+
+        cross = user_dense_tok.squeeze(1) * item_dense_tok.squeeze(1)
+        return self.dense_cross_proj(cross)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1638,6 +1660,8 @@ class PCVRHyFormer(nn.Module):
         item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
 
         ns_parts = [user_ns]
+        user_dense_tok = None
+        item_dense_tok = None
         if self.has_user_dense:
             user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
             ns_parts.append(user_dense_tok)
@@ -1669,6 +1693,19 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP2
+        # SOURCE_CONTEST: kaggle:criteo-display-ad-challenge
+        # SOURCE_TITLE: Display Advertising Challenge
+        # HYPOTHESIS: Add explicit dense-feature crosses (user x item) to enrich interaction modeling with minimal architecture overhead.
+        # EXPECTED_METRIC: val_auc_up
+        # ABLATION_SWITCH: --enable_dense_cross_features --dense_cross_scale 0.20
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        cross_vec = self._compute_dense_cross_vector(user_dense_tok, item_dense_tok)
+        if cross_vec is not None:
+            output = output + self.dense_cross_scale * cross_vec
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1709,6 +1746,10 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+
+        cross_vec = self._compute_dense_cross_vector(user_dense_tok, item_dense_tok)
+        if cross_vec is not None:
+            output = output + self.dense_cross_scale * cross_vec
 
         logits = self.clsfier(output)
         return logits, output
