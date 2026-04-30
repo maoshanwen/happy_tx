@@ -202,6 +202,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_pop_buckets', action='store_true', default=False,
                         help='If set, report hot/mid/cold validation AUC and '
                             'logloss when --item_popularity_json is provided')
+    parser.add_argument('--enable_chunked_inference', action='store_true', default=False,
+                        help='Enable chunked validation forward pass to reduce peak GPU memory')
+    parser.add_argument('--inference_chunk_size', type=int, default=1024,
+                        help='Chunk size used by --enable_chunked_inference during evaluation')
 
     args = parser.parse_args()
 
@@ -380,6 +384,8 @@ def main() -> None:
         train_config=vars(args),
         item_popularity_map=item_popularity_map,
         eval_pop_buckets=args.eval_pop_buckets,
+        enable_chunked_inference=args.enable_chunked_inference,
+        inference_chunk_size=args.inference_chunk_size,
     )
 
     trainer.train()

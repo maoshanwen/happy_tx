@@ -60,6 +60,8 @@ class PCVRHyFormerRankingTrainer:
         train_config: Optional[Dict[str, Any]] = None,
         item_popularity_map: Optional[Dict[int, str]] = None,
         eval_pop_buckets: bool = False,
+        enable_chunked_inference: bool = False,
+        inference_chunk_size: int = 1024,
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -111,6 +113,8 @@ class PCVRHyFormerRankingTrainer:
         self.train_config: Optional[Dict[str, Any]] = train_config
         self.item_popularity_map: Optional[Dict[int, str]] = item_popularity_map
         self.eval_pop_buckets: bool = eval_pop_buckets
+        self.enable_chunked_inference: bool = enable_chunked_inference
+        self.inference_chunk_size: int = max(1, int(inference_chunk_size))
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
@@ -543,8 +547,41 @@ class PCVRHyFormerRankingTrainer:
         label = device_batch['label']
         item_id = device_batch['item_id']
 
-        model_input = self._make_model_input(device_batch)
-        logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
-        logits = logits.squeeze(-1)  # (B,)
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP3
+        # SOURCE_CONTEST: kaggle:otto-recommender-system
+        # SOURCE_TITLE: OTTO – Multi-Objective Recommender System
+        # HYPOTHESIS: Chunked GPU memory management keeps evaluation stable on long sequences and large batches.
+        # EXPECTED_METRIC: eval_oom_down, val_auc_non_degrade
+        # ABLATION_SWITCH: --enable_chunked_inference --inference_chunk_size 1024
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        if not self.enable_chunked_inference:
+            model_input = self._make_model_input(device_batch)
+            logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
+            logits = logits.squeeze(-1)  # (B,)
+            return logits, label, item_id
+
+        batch_size = label.shape[0]
+        if batch_size <= self.inference_chunk_size:
+            model_input = self._make_model_input(device_batch)
+            logits, _ = self.model.predict(model_input)
+            logits = logits.squeeze(-1)
+            return logits, label, item_id
+
+        logits_list: List[torch.Tensor] = []
+        for start in range(0, batch_size, self.inference_chunk_size):
+            end = min(start + self.inference_chunk_size, batch_size)
+            chunk: Dict[str, Any] = {}
+            for k, v in device_batch.items():
+                if isinstance(v, torch.Tensor):
+                    chunk[k] = v[start:end]
+                else:
+                    chunk[k] = v
+            chunk_input = self._make_model_input(chunk)
+            chunk_logits, _ = self.model.predict(chunk_input)
+            logits_list.append(chunk_logits.squeeze(-1))
+
+        logits = torch.cat(logits_list, dim=0)
 
         return logits, label, item_id
