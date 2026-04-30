@@ -151,6 +151,7 @@ class PCVRParquetDataset(IterableDataset):
         shuffle: bool = True,
         buffer_batches: int = 20,
         row_group_range: Optional[Tuple[int, int]] = None,
+        row_group_indices: Optional[List[int]] = None,
         clip_vocab: bool = True,
         is_training: bool = True,
     ) -> None:
@@ -167,6 +168,8 @@ class PCVRParquetDataset(IterableDataset):
             buffer_batches: shuffle buffer size in units of batches.
             row_group_range: ``(start, end)`` slice of Row Groups; ``None`` to
                 use all Row Groups.
+            row_group_indices: optional explicit list of Row Group indices.
+                When provided, it takes precedence over ``row_group_range``.
             clip_vocab: if True, clip out-of-bound ids to 0; if False, raise.
             is_training: if True, derive ``label`` from ``label_type == 2``;
                 if False, return an all-zeros label column.
@@ -202,6 +205,12 @@ class PCVRParquetDataset(IterableDataset):
         if row_group_range is not None:
             start, end = row_group_range
             self._rg_list = self._rg_list[start:end]
+        if row_group_indices is not None:
+            selected = []
+            for idx in row_group_indices:
+                if 0 <= idx < len(self._rg_list):
+                    selected.append(self._rg_list[idx])
+            self._rg_list = selected
 
         self.num_rows = sum(r[2] for r in self._rg_list)
 
@@ -677,6 +686,7 @@ def get_pcvr_data(
     batch_size: int = 256,
     valid_ratio: float = 0.1,
     train_ratio: float = 1.0,
+    train_rg_sample_ratio: float = 1.0,
     num_workers: int = 16,
     buffer_batches: int = 20,
     shuffle_train: bool = True,
@@ -719,6 +729,23 @@ def get_pcvr_data(
     train_rows = sum(r[2] for r in rg_info[:n_train_rgs])
     valid_rows = sum(r[2] for r in rg_info[n_train_rgs:])
 
+    train_rg_indices = list(range(n_train_rgs))
+    if train_rg_sample_ratio < 1.0:
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP3
+        # SOURCE_CONTEST: kaggle:criteo-display-ad-challenge
+        # SOURCE_TITLE: Display Advertising Challenge
+        # HYPOTHESIS: Row-group chunk sampling keeps distribution coverage while reducing I/O and memory pressure.
+        # EXPECTED_METRIC: train_speed_up, val_auc_non_degrade
+        # ABLATION_SWITCH: --train_rg_sample_ratio 0.5
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        keep = max(1, int(len(train_rg_indices) * train_rg_sample_ratio))
+        train_rg_indices = sorted(random.sample(train_rg_indices, keep))
+        train_rows = sum(rg_info[i][2] for i in train_rg_indices)
+        logging.info(
+            f"train_rg_sample_ratio={train_rg_sample_ratio}: sampled {len(train_rg_indices)}/{n_train_rgs} train Row Groups")
+
     logging.info(f"Row Group split: {n_train_rgs} train ({train_rows} rows), "
                  f"{n_valid_rgs} valid ({valid_rows} rows)")
 
@@ -729,7 +756,7 @@ def get_pcvr_data(
         seq_max_lens=seq_max_lens,
         shuffle=shuffle_train,
         buffer_batches=buffer_batches,
-        row_group_range=(0, n_train_rgs),
+        row_group_indices=train_rg_indices,
         clip_vocab=clip_vocab,
     )
 

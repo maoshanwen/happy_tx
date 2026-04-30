@@ -76,6 +76,8 @@ def parse_args() -> argparse.Namespace:
                              'Lower values reduce memory usage.')
     parser.add_argument('--train_ratio', type=float, default=1.0,
                         help='Fraction of training Row Groups to use (takes the first N%)')
+    parser.add_argument('--train_rg_sample_ratio', type=float, default=1.0,
+                        help='Random sampling ratio applied to selected training Row Groups')
     parser.add_argument('--valid_ratio', type=float, default=0.1,
                         help='Fraction of all Row Groups used for validation (takes the tail)')
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
@@ -254,6 +256,7 @@ def main() -> None:
         batch_size=args.batch_size,
         valid_ratio=args.valid_ratio,
         train_ratio=args.train_ratio,
+        train_rg_sample_ratio=args.train_rg_sample_ratio,
         num_workers=args.num_workers,
         buffer_batches=args.buffer_batches,
         seed=args.seed,
