@@ -202,6 +202,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_pop_buckets', action='store_true', default=False,
                         help='If set, report hot/mid/cold validation AUC and '
                             'logloss when --item_popularity_json is provided')
+    parser.add_argument('--enable_seq_activity_logit', action='store_true', default=False,
+                        help='Inject normalized sequence-activity score into logits')
+    parser.add_argument('--seq_activity_scale', type=float, default=0.05,
+                        help='Scale for sequence-activity logit injection')
 
     args = parser.parse_args()
 
@@ -310,6 +314,8 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "enable_seq_activity_logit": args.enable_seq_activity_logit,
+        "seq_activity_scale": args.seq_activity_scale,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)

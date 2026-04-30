@@ -1225,6 +1225,8 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        enable_seq_activity_logit: bool = False,
+        seq_activity_scale: float = 0.05,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1244,6 +1246,8 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.enable_seq_activity_logit = enable_seq_activity_logit
+        self.seq_activity_scale = seq_activity_scale
 
         # ================== NS Tokens Construction ==================
 
@@ -1631,6 +1635,22 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _compute_seq_activity_feature(self, seq_lens: dict) -> Optional[torch.Tensor]:
+        """Compute a normalized activity scalar from per-domain sequence lengths."""
+        if not self.enable_seq_activity_logit:
+            return None
+
+        lens = []
+        for domain in self.seq_domains:
+            if domain in seq_lens:
+                lens.append(seq_lens[domain].float())
+        if not lens:
+            return None
+
+        stacked = torch.stack(lens, dim=1)
+        activity = torch.log1p(stacked.mean(dim=1))
+        return activity
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1672,6 +1692,20 @@ class PCVRHyFormer(nn.Module):
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP4
+        # SOURCE_CONTEST: kaggle:kddcup2012-track2
+        # SOURCE_TITLE: KDD Cup 2012, Track 2
+        # HYPOTHESIS: Sequence activity intensity carries extra user intent signal and can improve conversion ranking.
+        # EXPECTED_METRIC: val_auc_up, val_logloss_down
+        # ABLATION_SWITCH: --enable_seq_activity_logit --seq_activity_scale 0.05
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        activity = self._compute_seq_activity_feature(inputs.seq_lens)
+        if activity is not None:
+            logits = logits + self.seq_activity_scale * activity.unsqueeze(-1)
+
         return logits
 
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1711,4 +1745,7 @@ class PCVRHyFormer(nn.Module):
         )
 
         logits = self.clsfier(output)
+        activity = self._compute_seq_activity_feature(inputs.seq_lens)
+        if activity is not None:
+            logits = logits + self.seq_activity_scale * activity.unsqueeze(-1)
         return logits, output
