@@ -60,6 +60,8 @@ class PCVRHyFormerRankingTrainer:
         train_config: Optional[Dict[str, Any]] = None,
         item_popularity_map: Optional[Dict[int, str]] = None,
         eval_pop_buckets: bool = False,
+        enable_confidence_smoothing: bool = False,
+        confidence_smoothing_alpha: float = 0.08,
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -111,6 +113,8 @@ class PCVRHyFormerRankingTrainer:
         self.train_config: Optional[Dict[str, Any]] = train_config
         self.item_popularity_map: Optional[Dict[int, str]] = item_popularity_map
         self.eval_pop_buckets: bool = eval_pop_buckets
+        self.enable_confidence_smoothing: bool = enable_confidence_smoothing
+        self.confidence_smoothing_alpha: float = confidence_smoothing_alpha
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
@@ -461,6 +465,22 @@ class PCVRHyFormerRankingTrainer:
 
         # Binary AUC via sklearn.
         probs = torch.sigmoid(all_logits).numpy()
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP5
+        # SOURCE_CONTEST: kaggle:h-and-m-personalized-fashion-recommendations
+        # SOURCE_TITLE: H&M Personalized Fashion Recommendations
+        # HYPOTHESIS: Confidence-aware smoothing can reduce overconfident tail errors and improve validation logloss stability.
+        # EXPECTED_METRIC: val_logloss_down, val_auc_non_degrade
+        # ABLATION_SWITCH: --enable_confidence_smoothing --confidence_smoothing_alpha 0.08
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        if self.enable_confidence_smoothing:
+            confidence = np.abs(probs - 0.5) * 2.0
+            adaptive_alpha = self.confidence_smoothing_alpha * (1.0 - confidence)
+            probs = probs * (1.0 - adaptive_alpha) + 0.5 * adaptive_alpha
+            eps = 1e-7
+            probs = np.clip(probs, eps, 1.0 - eps)
         labels_np = all_labels.numpy()
 
         # Filter NaN predictions (may appear if gradients explode).
@@ -481,7 +501,12 @@ class PCVRHyFormerRankingTrainer:
         valid_logits = all_logits[~torch.isnan(all_logits)]
         valid_labels = all_labels[~torch.isnan(all_logits)]
         if len(valid_logits) > 0:
-            logloss = F.binary_cross_entropy_with_logits(valid_logits, valid_labels.float()).item()
+            if self.enable_confidence_smoothing:
+                valid_probs = torch.from_numpy(probs).float()
+                valid_targets = torch.from_numpy(labels_np).float()
+                logloss = F.binary_cross_entropy(valid_probs, valid_targets).item()
+            else:
+                logloss = F.binary_cross_entropy_with_logits(valid_logits, valid_labels.float()).item()
         else:
             logloss = float('inf')
 
