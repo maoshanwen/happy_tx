@@ -202,6 +202,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_pop_buckets', action='store_true', default=False,
                         help='If set, report hot/mid/cold validation AUC and '
                             'logloss when --item_popularity_json is provided')
+    parser.add_argument('--enable_length_statistics_feature', action='store_true', default=False,
+                        help='Inject length-statistics feature derived from active ids and sequence lengths')
+    parser.add_argument('--length_statistics_scale', type=float, default=0.10,
+                        help='Residual scale for length-statistics feature injection')
 
     args = parser.parse_args()
 
@@ -310,6 +314,8 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "enable_length_statistics_feature": args.enable_length_statistics_feature,
+        "length_statistics_scale": args.length_statistics_scale,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)

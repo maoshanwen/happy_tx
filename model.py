@@ -1225,6 +1225,8 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        enable_length_statistics_feature: bool = False,
+        length_statistics_scale: float = 0.10,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1244,6 +1246,8 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.enable_length_statistics_feature = enable_length_statistics_feature
+        self.length_statistics_scale = length_statistics_scale
 
         # ================== NS Tokens Construction ==================
 
@@ -1416,6 +1420,11 @@ class PCVRHyFormer(nn.Module):
         self.output_proj = nn.Sequential(
             nn.Linear(num_queries * self.num_sequences * d_model, d_model),
             nn.LayerNorm(d_model),
+        )
+        self.length_statistics_proj = nn.Sequential(
+            nn.Linear(self.num_sequences + 2, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
         )
 
         # Dropout
@@ -1631,6 +1640,17 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _compute_length_statistics_feature(self, inputs: ModelInput) -> Optional[torch.Tensor]:
+        """Approximate text-length style features with active-id and sequence-length statistics."""
+        if not self.enable_length_statistics_feature:
+            return None
+
+        user_active = (inputs.user_int_feats > 0).float().sum(dim=1, keepdim=True)
+        item_active = (inputs.item_int_feats > 0).float().sum(dim=1, keepdim=True)
+        seq_parts = [torch.log1p(inputs.seq_lens[domain].float()).unsqueeze(1) for domain in self.seq_domains]
+        stats = torch.cat([user_active, item_active] + seq_parts, dim=1)
+        return self.length_statistics_proj(stats)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1669,6 +1689,19 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP1
+        # SOURCE_CONTEST: kaggle:kddcup2012-track2
+        # SOURCE_TITLE: KDD Cup 2012, Track 2
+        # HYPOTHESIS: Original text-length features can be adapted here as active-id counts and sequence-length statistics to capture interaction complexity.
+        # EXPECTED_METRIC: val_auc_up
+        # ABLATION_SWITCH: --enable_length_statistics_feature --length_statistics_scale 0.10
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        length_feature = self._compute_length_statistics_feature(inputs)
+        if length_feature is not None:
+            output = output + self.length_statistics_scale * length_feature
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1709,6 +1742,10 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+
+        length_feature = self._compute_length_statistics_feature(inputs)
+        if length_feature is not None:
+            output = output + self.length_statistics_scale * length_feature
 
         logits = self.clsfier(output)
         return logits, output
