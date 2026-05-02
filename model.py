@@ -1225,6 +1225,8 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        enable_seq_domain_context: bool = False,
+        seq_domain_context_scale: float = 0.15,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1244,6 +1246,8 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.enable_seq_domain_context = enable_seq_domain_context
+        self.seq_domain_context_scale = seq_domain_context_scale
 
         # ================== NS Tokens Construction ==================
 
@@ -1416,6 +1420,11 @@ class PCVRHyFormer(nn.Module):
         self.output_proj = nn.Sequential(
             nn.Linear(num_queries * self.num_sequences * d_model, d_model),
             nn.LayerNorm(d_model),
+        )
+        self.seq_domain_context_proj = nn.Sequential(
+            nn.Linear(self.num_sequences * 2, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
         )
 
         # Dropout
@@ -1631,6 +1640,21 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _compute_seq_domain_context(self, seq_lens: dict) -> Optional[torch.Tensor]:
+        """Build a coarse domain-context vector from per-domain activity."""
+        if not self.enable_seq_domain_context:
+            return None
+
+        active_parts = []
+        length_parts = []
+        for domain in self.seq_domains:
+            lengths = seq_lens[domain].float()
+            active_parts.append((lengths > 0).float().unsqueeze(1))
+            length_parts.append(torch.log1p(lengths).unsqueeze(1))
+
+        context = torch.cat(active_parts + length_parts, dim=1)
+        return self.seq_domain_context_proj(context)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1669,6 +1693,19 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP2
+        # SOURCE_CONTEST: kaggle:landmark-retrieval-challenge
+        # SOURCE_TITLE: Google Landmark Retrieval Challenge
+        # HYPOTHESIS: Coarse source-domain style context can be approximated here by which behavioral sequence domains are active and how strong they are.
+        # EXPECTED_METRIC: val_auc_up
+        # ABLATION_SWITCH: --enable_seq_domain_context --seq_domain_context_scale 0.15
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        domain_context = self._compute_seq_domain_context(inputs.seq_lens)
+        if domain_context is not None:
+            output = output + self.seq_domain_context_scale * domain_context
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1709,6 +1746,10 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+
+        domain_context = self._compute_seq_domain_context(inputs.seq_lens)
+        if domain_context is not None:
+            output = output + self.seq_domain_context_scale * domain_context
 
         logits = self.clsfier(output)
         return logits, output

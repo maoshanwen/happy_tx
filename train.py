@@ -202,6 +202,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_pop_buckets', action='store_true', default=False,
                         help='If set, report hot/mid/cold validation AUC and '
                             'logloss when --item_popularity_json is provided')
+    parser.add_argument('--enable_seq_domain_context', action='store_true', default=False,
+                        help='Inject coarse per-domain context derived from sequence-domain activity')
+    parser.add_argument('--seq_domain_context_scale', type=float, default=0.15,
+                        help='Residual scale for sequence-domain context injection')
 
     args = parser.parse_args()
 
@@ -310,6 +314,8 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "enable_seq_domain_context": args.enable_seq_domain_context,
+        "seq_domain_context_scale": args.seq_domain_context_scale,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)
