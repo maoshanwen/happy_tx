@@ -1225,6 +1225,9 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        enable_hashed_id_bucket_feature: bool = False,
+        hashed_id_bucket_size: int = 4096,
+        hashed_id_feature_scale: float = 0.10,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
@@ -1244,6 +1247,9 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.enable_hashed_id_bucket_feature = enable_hashed_id_bucket_feature
+        self.hashed_id_bucket_size = hashed_id_bucket_size
+        self.hashed_id_feature_scale = hashed_id_feature_scale
 
         # ================== NS Tokens Construction ==================
 
@@ -1417,6 +1423,11 @@ class PCVRHyFormer(nn.Module):
             nn.Linear(num_queries * self.num_sequences * d_model, d_model),
             nn.LayerNorm(d_model),
         )
+        self.hashed_id_embedding = nn.Embedding(hashed_id_bucket_size + 1, d_model, padding_idx=0)
+        self.hashed_id_proj = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+        )
 
         # Dropout
         self.emb_dropout = nn.Dropout(dropout_rate)
@@ -1466,6 +1477,9 @@ class PCVRHyFormer(nn.Module):
         if self.num_time_buckets > 0:
             nn.init.xavier_normal_(self.time_embedding.weight.data)
             self.time_embedding.weight.data[0, :] = 0
+
+        nn.init.xavier_normal_(self.hashed_id_embedding.weight.data)
+        self.hashed_id_embedding.weight.data[0, :] = 0
 
     def reinit_high_cardinality_params(
         self, cardinality_threshold: int = 10000
@@ -1631,6 +1645,28 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _pooled_hashed_bucket_embedding(self, feats: torch.Tensor) -> torch.Tensor:
+        positive = feats > 0
+        hashed = torch.where(
+            positive,
+            torch.remainder(feats, self.hashed_id_bucket_size) + 1,
+            torch.zeros_like(feats),
+        )
+        embedded = self.hashed_id_embedding(hashed)
+        mask = positive.unsqueeze(-1)
+        denom = mask.sum(dim=1).clamp_min(1).float()
+        pooled = (embedded * mask.float()).sum(dim=1) / denom
+        return pooled
+
+    def _compute_hashed_id_feature(self, inputs: ModelInput) -> Optional[torch.Tensor]:
+        """Approximate token normalization by coarse hashing of categorical ids."""
+        if not self.enable_hashed_id_bucket_feature:
+            return None
+
+        user_bucket = self._pooled_hashed_bucket_embedding(inputs.user_int_feats)
+        item_bucket = self._pooled_hashed_bucket_embedding(inputs.item_int_feats)
+        return self.hashed_id_proj(user_bucket + item_bucket)
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
         # 1. NS tokens: grouped projection
@@ -1669,6 +1705,19 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=self.training
         )
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP1
+        # SOURCE_CONTEST: kaggle:avito-context-ad-clicks
+        # SOURCE_TITLE: Avito Context Ad Clicks
+        # HYPOTHESIS: Text stemming's sparsity-reduction idea can be adapted here by hashing categorical ids into coarse buckets and learning a normalized view.
+        # EXPECTED_METRIC: val_auc_up
+        # ABLATION_SWITCH: --enable_hashed_id_bucket_feature --hashed_id_bucket_size 4096 --hashed_id_feature_scale 0.10
+        # RISK_LEVEL: medium
+        # REVIEW_OWNER: sharon
+        hashed_feature = self._compute_hashed_id_feature(inputs)
+        if hashed_feature is not None:
+            output = output + self.hashed_id_feature_scale * hashed_feature
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
@@ -1709,6 +1758,10 @@ class PCVRHyFormer(nn.Module):
             q_tokens_list, ns_tokens, seq_tokens_list, seq_masks_list,
             apply_dropout=False
         )
+
+        hashed_feature = self._compute_hashed_id_feature(inputs)
+        if hashed_feature is not None:
+            output = output + self.hashed_id_feature_scale * hashed_feature
 
         logits = self.clsfier(output)
         return logits, output

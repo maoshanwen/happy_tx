@@ -202,6 +202,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_pop_buckets', action='store_true', default=False,
                         help='If set, report hot/mid/cold validation AUC and '
                             'logloss when --item_popularity_json is provided')
+    parser.add_argument('--enable_hashed_id_bucket_feature', action='store_true', default=False,
+                        help='Inject coarse hashed-id bucket features to reduce sparsity of high-cardinality ids')
+    parser.add_argument('--hashed_id_bucket_size', type=int, default=4096,
+                        help='Bucket size used by --enable_hashed_id_bucket_feature')
+    parser.add_argument('--hashed_id_feature_scale', type=float, default=0.10,
+                        help='Residual scale for hashed-id bucket feature injection')
 
     args = parser.parse_args()
 
@@ -310,6 +316,9 @@ def main() -> None:
         "ns_tokenizer_type": args.ns_tokenizer_type,
         "user_ns_tokens": args.user_ns_tokens,
         "item_ns_tokens": args.item_ns_tokens,
+        "enable_hashed_id_bucket_feature": args.enable_hashed_id_bucket_feature,
+        "hashed_id_bucket_size": args.hashed_id_bucket_size,
+        "hashed_id_feature_scale": args.hashed_id_feature_scale,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)
