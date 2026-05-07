@@ -206,6 +206,10 @@ def parse_args() -> argparse.Namespace:
                         help='Inject normalized sequence-activity score into logits')
     parser.add_argument('--seq_activity_scale', type=float, default=0.05,
                         help='Scale for sequence-activity logit injection')
+    parser.add_argument('--enable_confidence_smoothing', action='store_true', default=False,
+                        help='Apply confidence-aware probability smoothing during validation')
+    parser.add_argument('--confidence_smoothing_alpha', type=float, default=0.08,
+                        help='Base smoothing strength for --enable_confidence_smoothing')
 
     args = parser.parse_args()
 
@@ -386,6 +390,8 @@ def main() -> None:
         train_config=vars(args),
         item_popularity_map=item_popularity_map,
         eval_pop_buckets=args.eval_pop_buckets,
+        enable_confidence_smoothing=args.enable_confidence_smoothing,
+        confidence_smoothing_alpha=args.confidence_smoothing_alpha,
     )
 
     trainer.train()
