@@ -8,6 +8,7 @@ import os
 import glob
 import shutil
 import logging
+from contextlib import nullcontext
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -58,10 +59,18 @@ class PCVRHyFormerRankingTrainer:
         ns_groups_path: Optional[str] = None,
         eval_every_n_steps: int = 0,
         train_config: Optional[Dict[str, Any]] = None,
+        enable_hist_decay_rerank: bool = False,
+        hist_decay_alpha: float = 0.92,
+        hist_recent_k: int = 30,
+        type_boost_click: float = 1.0,
+        type_boost_buy: float = 1.25,
         item_popularity_map: Optional[Dict[int, str]] = None,
         eval_pop_buckets: bool = False,
         enable_confidence_smoothing: bool = False,
         confidence_smoothing_alpha: float = 0.08,
+        micro_batch_size: int = 0,
+        use_amp: bool = False,
+        amp_dtype: str = 'bf16',
     ) -> None:
         self.model: nn.Module = model
         self.train_loader: DataLoader = train_loader
@@ -111,10 +120,52 @@ class PCVRHyFormerRankingTrainer:
         self.ckpt_params: Dict[str, Any] = ckpt_params or {}
         self.eval_every_n_steps: int = eval_every_n_steps
         self.train_config: Optional[Dict[str, Any]] = train_config
+        self.enable_hist_decay_rerank: bool = enable_hist_decay_rerank
+        self.hist_decay_alpha: float = hist_decay_alpha
+        self.hist_recent_k: int = max(1, int(hist_recent_k))
+        self.type_boost_click: float = type_boost_click
+        self.type_boost_buy: float = type_boost_buy
         self.item_popularity_map: Optional[Dict[int, str]] = item_popularity_map
         self.eval_pop_buckets: bool = eval_pop_buckets
         self.enable_confidence_smoothing: bool = enable_confidence_smoothing
         self.confidence_smoothing_alpha: float = confidence_smoothing_alpha
+        self.micro_batch_size: int = max(0, int(micro_batch_size))
+        self.use_amp: bool = bool(use_amp and str(device).startswith('cuda'))
+        self.amp_dtype: str = str(amp_dtype).lower()
+        if self.amp_dtype not in ('fp16', 'bf16'):
+            logging.warning(f"Unknown amp_dtype={amp_dtype}, fallback to bf16")
+            self.amp_dtype = 'bf16'
+        self.scaler: Optional[torch.cuda.amp.GradScaler] = None
+        if self.use_amp and self.amp_dtype == 'fp16':
+            self.scaler = torch.cuda.amp.GradScaler(enabled=True)
+
+        if self.use_amp:
+            logging.info(
+                f"AMP enabled (dtype={self.amp_dtype}), micro_batch_size={self.micro_batch_size or 'off'}"
+            )
+
+    def _apply_hist_decay_rerank(
+        self,
+        probs: np.ndarray,
+        history_signal: np.ndarray,
+    ) -> np.ndarray:
+        """Apply lightweight history-aware rerank on validation probabilities."""
+        if probs.size == 0:
+            return probs
+
+        hist = np.asarray(history_signal, dtype=np.float32)
+        hist = np.nan_to_num(hist, nan=0.0)
+        hist = np.clip(hist, 0.0, None)
+
+        hist_capped = np.minimum(hist, float(self.hist_recent_k))
+        hist_norm = hist_capped / float(self.hist_recent_k)
+
+        decay = np.power(self.hist_decay_alpha, 1.0 - hist_norm)
+        type_boost = self.type_boost_click + (self.type_boost_buy - self.type_boost_click) * hist_norm
+        centered = (decay * type_boost) - np.mean(decay * type_boost)
+        delta = 0.03 * centered
+
+        return np.clip(probs + delta, 1e-6, 1.0 - 1e-6)
 
         logging.info(f"PCVRHyFormerRankingTrainer loss_type={loss_type}, "
                      f"focal_alpha={focal_alpha}, focal_gamma={focal_gamma}, "
@@ -410,30 +461,75 @@ class PCVRHyFormerRankingTrainer:
     def _train_step(self, batch: Dict[str, Any]) -> float:
         """Run a single training step and return the scalar loss value."""
         device_batch = self._batch_to_device(batch)
-        label = device_batch['label'].float()
+        full_batch_size = int(device_batch['label'].shape[0])
+
+        if self.micro_batch_size <= 0 or self.micro_batch_size >= full_batch_size:
+            micro_batches = [device_batch]
+        else:
+            micro_batches = []
+            for start in range(0, full_batch_size, self.micro_batch_size):
+                end = min(start + self.micro_batch_size, full_batch_size)
+                chunk: Dict[str, Any] = {}
+                for k, v in device_batch.items():
+                    if isinstance(v, torch.Tensor) and v.shape and v.shape[0] == full_batch_size:
+                        chunk[k] = v[start:end]
+                    else:
+                        chunk[k] = v
+                micro_batches.append(chunk)
 
         self.dense_optimizer.zero_grad()
         if self.sparse_optimizer is not None:
             self.sparse_optimizer.zero_grad()
 
-        model_input = self._make_model_input(device_batch)
-        logits = self.model(model_input)  # (B, 1)
-        logits = logits.squeeze(-1)  # (B,)
+        total_loss = 0.0
+        for micro in micro_batches:
+            label = micro['label'].float()
+            model_input = self._make_model_input(micro)
 
-        if self.loss_type == 'focal':
-            loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
-        else:
-            loss = F.binary_cross_entropy_with_logits(logits, label)
-        loss.backward()
+            if self.use_amp:
+                amp_dtype = torch.bfloat16 if self.amp_dtype == 'bf16' else torch.float16
+                amp_ctx = torch.autocast(device_type='cuda', dtype=amp_dtype)
+            else:
+                amp_ctx = nullcontext()
+
+            with amp_ctx:
+                logits = self.model(model_input)  # (B, 1)
+                logits = logits.squeeze(-1)  # (B,)
+
+                if self.loss_type == 'focal':
+                    loss = sigmoid_focal_loss(logits, label, alpha=self.focal_alpha, gamma=self.focal_gamma)
+                else:
+                    loss = F.binary_cross_entropy_with_logits(logits, label)
+
+            # Average gradients across micro-batches to keep effective scale.
+            loss_for_backward = loss / len(micro_batches)
+            if self.scaler is not None:
+                self.scaler.scale(loss_for_backward).backward()
+            else:
+                loss_for_backward.backward()
+
+            total_loss += float(loss.detach().item()) * int(label.shape[0])
+
+        if self.scaler is not None:
+            self.scaler.unscale_(self.dense_optimizer)
+            if self.sparse_optimizer is not None:
+                self.scaler.unscale_(self.sparse_optimizer)
+
         # foreach=False: avoids a PyTorch _foreach_norm CUDA kernel bug observed
         # with certain tensor shapes in this project.
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0, foreach=False)
 
-        self.dense_optimizer.step()
-        if self.sparse_optimizer is not None:
-            self.sparse_optimizer.step()
+        if self.scaler is not None:
+            self.scaler.step(self.dense_optimizer)
+            if self.sparse_optimizer is not None:
+                self.scaler.step(self.sparse_optimizer)
+            self.scaler.update()
+        else:
+            self.dense_optimizer.step()
+            if self.sparse_optimizer is not None:
+                self.sparse_optimizer.step()
 
-        return loss.item()
+        return total_loss / max(1, full_batch_size)
 
     def evaluate(self, epoch: Optional[int] = None) -> Tuple[float, float]:
         """Run validation over ``self.valid_loader`` and return ``(AUC, logloss)``.
@@ -450,17 +546,20 @@ class PCVRHyFormerRankingTrainer:
 
         all_logits_list = []
         all_labels_list = []
+        all_history_signal_list = []
         all_item_ids_list = []
 
         with torch.no_grad():
             for step, batch in pbar:
-                logits, labels, item_ids = self._evaluate_step(batch)
+                logits, labels, history_signal, item_ids = self._evaluate_step(batch)
                 all_logits_list.append(logits.detach().cpu())
                 all_labels_list.append(labels.detach().cpu())
+                all_history_signal_list.append(history_signal.detach().cpu())
                 all_item_ids_list.append(item_ids.detach().cpu())
 
         all_logits = torch.cat(all_logits_list, dim=0)
         all_labels = torch.cat(all_labels_list, dim=0).long()
+        all_history_signal = torch.cat(all_history_signal_list, dim=0).float()
         all_item_ids = torch.cat(all_item_ids_list, dim=0).long()
 
         # Binary AUC via sklearn.
@@ -491,6 +590,24 @@ class PCVRHyFormerRankingTrainer:
             valid_mask = ~nan_mask
             probs = probs[valid_mask]
             labels_np = labels_np[valid_mask]
+            all_history_signal = all_history_signal[valid_mask]
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP2
+        # SOURCE_CONTEST: kaggle:otto-recommender-system
+        # SOURCE_TITLE: OTTO - Multi-Objective Recommender System
+        # HYPOTHESIS: Rerank candidate scores with exponential decay over
+        # session history, focusing on recent-k actions and interaction-type
+        # boost to improve ranking quality.
+        # EXPECTED_METRIC: val_auc_up, calibration_improve
+        # ABLATION_SWITCH: --enable_hist_decay_rerank --hist_decay_alpha 0.90 --hist_recent_k 30
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        if self.enable_hist_decay_rerank:
+            probs = self._apply_hist_decay_rerank(
+                probs,
+                all_history_signal.numpy(),
+            )
 
         if len(probs) == 0 or len(np.unique(labels_np)) < 2:
             auc = 0.0
@@ -562,14 +679,17 @@ class PCVRHyFormerRankingTrainer:
 
     def _evaluate_step(
         self, batch: Dict[str, Any]
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run a single validation step and return ``(logits, labels)``."""
         device_batch = self._batch_to_device(batch)
         label = device_batch['label']
+        seq_domains = device_batch['_seq_domains']
+        seq_lens = [device_batch[f'{domain}_len'].float() for domain in seq_domains]
+        history_signal = torch.stack(seq_lens, dim=1).mean(dim=1)
         item_id = device_batch['item_id']
 
         model_input = self._make_model_input(device_batch)
         logits, _ = self.model.predict(model_input)  # (B, 1), (B, D)
         logits = logits.squeeze(-1)  # (B,)
 
-        return logits, label, item_id
+        return logits, label, history_signal, item_id

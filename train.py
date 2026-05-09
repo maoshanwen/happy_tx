@@ -81,6 +81,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--eval_every_n_steps', type=int, default=0,
                         help='Run validation every N steps '
                              '(0 = only at the end of each epoch)')
+    parser.add_argument('--enable_hist_decay_rerank', action='store_true', default=False,
+                        help='Enable history-aware exponential-decay rerank during evaluation only')
+    parser.add_argument('--hist_decay_alpha', type=float, default=0.92,
+                        help='Decay alpha for history-aware rerank (effective when enabled)')
+    parser.add_argument('--hist_recent_k', type=int, default=30,
+                        help='Cap history signal by recent-k actions for history-aware rerank')
+    parser.add_argument('--type_boost_click', type=float, default=1.0,
+                        help='Click-type boost factor for history-aware rerank')
+    parser.add_argument('--type_boost_buy', type=float, default=1.25,
+                        help='Buy-type boost factor for history-aware rerank')
     parser.add_argument('--seq_max_lens', type=str,
                         default='seq_a:256,seq_b:256,seq_c:512,seq_d:512',
                         help='Per-domain sequence truncation, format: seq_d:256,seq_c:128')
@@ -210,6 +220,24 @@ def parse_args() -> argparse.Namespace:
                         help='Apply confidence-aware probability smoothing during validation')
     parser.add_argument('--confidence_smoothing_alpha', type=float, default=0.08,
                         help='Base smoothing strength for --enable_confidence_smoothing')
+    parser.add_argument('--micro_batch_size', type=int, default=0,
+                        help='If > 0, split each training batch into micro-batches '
+                             'for gradient accumulation to reduce peak GPU memory')
+    parser.add_argument('--use_amp', action='store_true', default=False,
+                        help='Enable CUDA automatic mixed precision for training')
+    parser.add_argument('--amp_dtype', type=str, default='bf16', choices=['fp16', 'bf16'],
+                        help='AMP dtype used when --use_amp is enabled')
+    parser.add_argument('--fp32_seq_domains', type=str, default='',
+                        help='Comma-separated sequence domains forced to FP32 under AMP, '
+                             'e.g. seq_c,seq_d')
+    parser.add_argument('--fp32_user_ns', action='store_true', default=False,
+                        help='Force user NS tokenizer branch to FP32 under AMP')
+    parser.add_argument('--fp32_item_ns', action='store_true', default=False,
+                        help='Force item NS tokenizer branch to FP32 under AMP')
+    parser.add_argument('--fp32_user_dense', action='store_true', default=False,
+                        help='Force user dense projection branch to FP32 under AMP')
+    parser.add_argument('--fp32_item_dense', action='store_true', default=False,
+                        help='Force item dense projection branch to FP32 under AMP')
 
     args = parser.parse_args()
 
@@ -320,6 +348,11 @@ def main() -> None:
         "item_ns_tokens": args.item_ns_tokens,
         "enable_seq_activity_logit": args.enable_seq_activity_logit,
         "seq_activity_scale": args.seq_activity_scale,
+        "fp32_seq_domains": [d.strip() for d in args.fp32_seq_domains.split(',') if d.strip()],
+        "fp32_user_ns": args.fp32_user_ns,
+        "fp32_item_ns": args.fp32_item_ns,
+        "fp32_user_dense": args.fp32_user_dense,
+        "fp32_item_dense": args.fp32_item_dense,
     }
 
     model = PCVRHyFormer(**model_args).to(args.device)
@@ -388,10 +421,18 @@ def main() -> None:
         ns_groups_path=args.ns_groups_json if args.ns_groups_json and os.path.exists(args.ns_groups_json) else None,
         eval_every_n_steps=args.eval_every_n_steps,
         train_config=vars(args),
+        enable_hist_decay_rerank=args.enable_hist_decay_rerank,
+        hist_decay_alpha=args.hist_decay_alpha,
+        hist_recent_k=args.hist_recent_k,
+        type_boost_click=args.type_boost_click,
+        type_boost_buy=args.type_boost_buy,
         item_popularity_map=item_popularity_map,
         eval_pop_buckets=args.eval_pop_buckets,
         enable_confidence_smoothing=args.enable_confidence_smoothing,
         confidence_smoothing_alpha=args.confidence_smoothing_alpha,
+        micro_batch_size=args.micro_batch_size,
+        use_amp=args.use_amp,
+        amp_dtype=args.amp_dtype,
     )
 
     trainer.train()
