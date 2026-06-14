@@ -1,0 +1,4 @@
+{
+  "_comment": "Local Taiji runtime overrides to keep init command robust in minimal containers.",
+  "initCmd": "mkdir -p /data && touch /data/initCmdCompletedFile"
+}

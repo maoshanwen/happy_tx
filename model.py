@@ -2,6 +2,7 @@
 
 import logging
 import math
+from contextlib import nullcontext
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -1225,10 +1226,18 @@ class PCVRHyFormer(nn.Module):
         rope_base: float = 10000.0,
         emb_skip_threshold: int = 0,
         seq_id_threshold: int = 10000,
+        enable_seq_activity_logit: bool = False,
+        seq_activity_scale: float = 0.05,
         # NS tokenizer variant
         ns_tokenizer_type: str = 'rankmixer',
         user_ns_tokens: int = 0,
         item_ns_tokens: int = 0,
+        # Precision policy for important features under AMP.
+        fp32_seq_domains: Optional[List[str]] = None,
+        fp32_user_ns: bool = False,
+        fp32_item_ns: bool = False,
+        fp32_user_dense: bool = False,
+        fp32_item_dense: bool = False,
     ) -> None:
         super().__init__()
 
@@ -1244,6 +1253,13 @@ class PCVRHyFormer(nn.Module):
         self.emb_skip_threshold = emb_skip_threshold
         self.seq_id_threshold = seq_id_threshold
         self.ns_tokenizer_type = ns_tokenizer_type
+        self.enable_seq_activity_logit = enable_seq_activity_logit
+        self.seq_activity_scale = seq_activity_scale
+        self.fp32_seq_domains = set(fp32_seq_domains or [])
+        self.fp32_user_ns = fp32_user_ns
+        self.fp32_item_ns = fp32_item_ns
+        self.fp32_user_dense = fp32_user_dense
+        self.fp32_item_dense = fp32_item_dense
 
         # ================== NS Tokens Construction ==================
 
@@ -1541,6 +1557,21 @@ class PCVRHyFormer(nn.Module):
         sparse_ptrs = {p.data_ptr() for p in self.get_sparse_params()}
         return [p for p in self.parameters() if p.data_ptr() not in sparse_ptrs]
 
+    def _amp_compute_dtype(self, tensor: torch.Tensor) -> torch.dtype:
+        """Return the active CUDA autocast dtype for this tensor context."""
+        if tensor.is_cuda and torch.is_autocast_enabled():
+            try:
+                return torch.get_autocast_dtype('cuda')
+            except TypeError:
+                return torch.get_autocast_gpu_dtype()
+        return torch.float32
+
+    def _amp_fp32_ctx(self, tensor: torch.Tensor, force_fp32: bool):
+        """Disable CUDA autocast for important branches when requested."""
+        if force_fp32 and tensor.is_cuda and torch.is_autocast_enabled():
+            return torch.autocast(device_type='cuda', enabled=False)
+        return nullcontext()
+
     def _embed_seq_domain(
         self,
         seq: torch.Tensor,
@@ -1549,27 +1580,33 @@ class PCVRHyFormer(nn.Module):
         is_id: List[bool],
         emb_index: List[int],
         time_bucket_ids: torch.Tensor,
+        force_fp32: bool = False,
+        output_dtype: Optional[torch.dtype] = None,
     ) -> torch.Tensor:
         """Embeds a sequence domain by concatenating sideinfo embeddings and projecting to d_model."""
         B, S, L = seq.shape
-        emb_list = []
-        for i in range(S):
-            real_idx = emb_index[i] if i < len(emb_index) else -1
-            if real_idx == -1:
-                # Feature skipped by emb_skip_threshold: output zero vector
-                emb_list.append(seq.new_zeros(B, L, self.emb_dim, dtype=torch.float))
-            else:
-                emb = sideinfo_embs[real_idx]
-                e = emb(seq[:, i, :])  # (B, L, emb_dim)
-                if is_id[i] and self.training:
-                    e = self.seq_id_emb_dropout(e)
-                emb_list.append(e)
-        cat_emb = torch.cat(emb_list, dim=-1)  # (B, L, S*emb_dim)
-        token_emb = F.gelu(proj(cat_emb))  # (B, L, D)
+        with self._amp_fp32_ctx(seq, force_fp32):
+            emb_list = []
+            for i in range(S):
+                real_idx = emb_index[i] if i < len(emb_index) else -1
+                if real_idx == -1:
+                    # Feature skipped by emb_skip_threshold: output zero vector
+                    emb_list.append(seq.new_zeros(B, L, self.emb_dim, dtype=torch.float))
+                else:
+                    emb = sideinfo_embs[real_idx]
+                    e = emb(seq[:, i, :])  # (B, L, emb_dim)
+                    if is_id[i] and self.training:
+                        e = self.seq_id_emb_dropout(e)
+                    emb_list.append(e)
+            cat_emb = torch.cat(emb_list, dim=-1)  # (B, L, S*emb_dim)
+            token_emb = F.gelu(proj(cat_emb))  # (B, L, D)
 
-        # Add time bucket embedding (all-zero ids produce zero vectors via padding_idx=0)
-        if self.num_time_buckets > 0:
-            token_emb = token_emb + self.time_embedding(time_bucket_ids)
+            # Add time bucket embedding (all-zero ids produce zero vectors via padding_idx=0)
+            if self.num_time_buckets > 0:
+                token_emb = token_emb + self.time_embedding(time_bucket_ids)
+
+        if output_dtype is not None and token_emb.dtype != output_dtype:
+            token_emb = token_emb.to(output_dtype)
 
         return token_emb
 
@@ -1631,19 +1668,50 @@ class PCVRHyFormer(nn.Module):
 
         return output
 
+    def _compute_seq_activity_feature(self, seq_lens: dict) -> Optional[torch.Tensor]:
+        """Compute a normalized activity scalar from per-domain sequence lengths."""
+        if not self.enable_seq_activity_logit:
+            return None
+
+        lens = []
+        for domain in self.seq_domains:
+            if domain in seq_lens:
+                lens.append(seq_lens[domain].float())
+        if not lens:
+            return None
+
+        stacked = torch.stack(lens, dim=1)
+        activity = torch.log1p(stacked.mean(dim=1))
+        return activity
+
     def forward(self, inputs: ModelInput) -> torch.Tensor:
         """Runs the forward pass of the PCVRHyFormer model."""
+        amp_dtype = self._amp_compute_dtype(inputs.user_int_feats)
+
         # 1. NS tokens: grouped projection
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
-        item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
+        with self._amp_fp32_ctx(inputs.user_int_feats, self.fp32_user_ns):
+            user_ns = self.user_ns_tokenizer(inputs.user_int_feats)   # (B, num_user_groups, D)
+        if user_ns.dtype != amp_dtype:
+            user_ns = user_ns.to(amp_dtype)
+
+        with self._amp_fp32_ctx(inputs.item_int_feats, self.fp32_item_ns):
+            item_ns = self.item_ns_tokenizer(inputs.item_int_feats)   # (B, num_item_groups, D)
+        if item_ns.dtype != amp_dtype:
+            item_ns = item_ns.to(amp_dtype)
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            with self._amp_fp32_ctx(inputs.user_dense_feats, self.fp32_user_dense):
+                user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            if user_dense_tok.dtype != amp_dtype:
+                user_dense_tok = user_dense_tok.to(amp_dtype)
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
-            item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            with self._amp_fp32_ctx(inputs.item_dense_feats, self.fp32_item_dense):
+                item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)  # (B, 1, D)
+            if item_dense_tok.dtype != amp_dtype:
+                item_dense_tok = item_dense_tok.to(amp_dtype)
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)  # (B, num_ns, D)
@@ -1652,11 +1720,14 @@ class PCVRHyFormer(nn.Module):
         seq_tokens_list = []
         seq_masks_list = []
         for domain in self.seq_domains:
+            force_domain_fp32 = domain in self.fp32_seq_domains
             tokens = self._embed_seq_domain(
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
-                inputs.seq_time_buckets[domain])
+                inputs.seq_time_buckets[domain],
+                force_fp32=force_domain_fp32,
+                output_dtype=amp_dtype)
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
@@ -1672,21 +1743,50 @@ class PCVRHyFormer(nn.Module):
 
         # 5. Classifier
         logits = self.clsfier(output)  # (B, action_num)
+
+        # [AI_INNOVATION]
+        # INNOVATION_ID: IP4
+        # SOURCE_CONTEST: kaggle:kddcup2012-track2
+        # SOURCE_TITLE: KDD Cup 2012, Track 2
+        # HYPOTHESIS: Sequence activity intensity carries extra user intent signal and can improve conversion ranking.
+        # EXPECTED_METRIC: val_auc_up, val_logloss_down
+        # ABLATION_SWITCH: --enable_seq_activity_logit --seq_activity_scale 0.05
+        # RISK_LEVEL: low
+        # REVIEW_OWNER: sharon
+        activity = self._compute_seq_activity_feature(inputs.seq_lens)
+        if activity is not None:
+            logits = logits + self.seq_activity_scale * activity.unsqueeze(-1)
+
         return logits
 
     def predict(self, inputs: ModelInput) -> Tuple[torch.Tensor, torch.Tensor]:
         """Runs inference without dropout, returning both logits and embeddings."""
         # Reuses forward logic but without dropout
-        user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
-        item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
+        amp_dtype = self._amp_compute_dtype(inputs.user_int_feats)
+
+        with self._amp_fp32_ctx(inputs.user_int_feats, self.fp32_user_ns):
+            user_ns = self.user_ns_tokenizer(inputs.user_int_feats)
+        if user_ns.dtype != amp_dtype:
+            user_ns = user_ns.to(amp_dtype)
+
+        with self._amp_fp32_ctx(inputs.item_int_feats, self.fp32_item_ns):
+            item_ns = self.item_ns_tokenizer(inputs.item_int_feats)
+        if item_ns.dtype != amp_dtype:
+            item_ns = item_ns.to(amp_dtype)
 
         ns_parts = [user_ns]
         if self.has_user_dense:
-            user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
+            with self._amp_fp32_ctx(inputs.user_dense_feats, self.fp32_user_dense):
+                user_dense_tok = F.silu(self.user_dense_proj(inputs.user_dense_feats)).unsqueeze(1)
+            if user_dense_tok.dtype != amp_dtype:
+                user_dense_tok = user_dense_tok.to(amp_dtype)
             ns_parts.append(user_dense_tok)
         ns_parts.append(item_ns)
         if self.has_item_dense:
-            item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
+            with self._amp_fp32_ctx(inputs.item_dense_feats, self.fp32_item_dense):
+                item_dense_tok = F.silu(self.item_dense_proj(inputs.item_dense_feats)).unsqueeze(1)
+            if item_dense_tok.dtype != amp_dtype:
+                item_dense_tok = item_dense_tok.to(amp_dtype)
             ns_parts.append(item_dense_tok)
 
         ns_tokens = torch.cat(ns_parts, dim=1)
@@ -1694,11 +1794,14 @@ class PCVRHyFormer(nn.Module):
         seq_tokens_list = []
         seq_masks_list = []
         for domain in self.seq_domains:
+            force_domain_fp32 = domain in self.fp32_seq_domains
             tokens = self._embed_seq_domain(
                 inputs.seq_data[domain],
                 self._seq_embs[domain], self._seq_proj[domain],
                 self._seq_is_id[domain], self._seq_emb_index[domain],
-                inputs.seq_time_buckets[domain])
+                inputs.seq_time_buckets[domain],
+                force_fp32=force_domain_fp32,
+                output_dtype=amp_dtype)
             seq_tokens_list.append(tokens)
             mask = self._make_padding_mask(inputs.seq_lens[domain], inputs.seq_data[domain].shape[2])
             seq_masks_list.append(mask)
@@ -1711,4 +1814,7 @@ class PCVRHyFormer(nn.Module):
         )
 
         logits = self.clsfier(output)
+        activity = self._compute_seq_activity_feature(inputs.seq_lens)
+        if activity is not None:
+            logits = logits + self.seq_activity_scale * activity.unsqueeze(-1)
         return logits, output
